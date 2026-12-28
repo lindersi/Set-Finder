@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0f1117" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>Set Finder</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="apple-touch-icon" href="./icon.svg" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Top floating HUD -->
+      <header class="hud-top">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-title">Set Finder</span>
+        </div>
+        <div id="status-pill" class="status-pill">Bereit</div>
+        <div class="hud-actions">
+          <button id="btn-labels" class="icon-btn" title="Karten-Labels ein/aus" aria-label="Labels">
+            <span>Labels</span>
+          </button>
+          <button id="btn-samples" class="icon-btn" title="Beispielbilder" aria-label="Beispiele">
+            <span>Beispiele</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main camera / snapshot stage -->
+      <main id="stage" class="stage">
+        <video id="camera-video" playsinline autoplay muted class="hidden"></video>
+        <canvas id="image-canvas" class="hidden"></canvas>
+        <canvas id="overlay-canvas"></canvas>
+
+        <!-- Welcome / empty state when camera not yet started -->
+        <div id="empty-state" class="empty-state">
+          <div class="empty-card">
+            <img src="./icon.svg" alt="Set Finder" class="empty-logo" />
+            <h1>Set Finder</h1>
+            <p>
+              Richte die Kamera auf die ausgelegten Set-Karten oder wähle ein Foto aus. Gefundene
+              Sets werden farbig umrandet.
+            </p>
+            <div class="empty-buttons">
+              <button id="btn-start-camera" class="btn-primary">Kamera starten</button>
+              <button id="btn-empty-upload" class="btn-secondary">Foto wählen / aufnehmen</button>
+              <button id="btn-empty-sample" class="btn-ghost">Mit Testfoto ausprobieren</button>
+            </div>
+            <p id="camera-error" class="camera-error hidden"></p>
+          </div>
+        </div>
+
+        <!-- Subtle analyzing spinner -->
+        <div id="busy-badge" class="busy-badge hidden">
+          <span class="spinner"></span> Analysiere…
+        </div>
+      </main>
+
+      <!-- Bottom dock -->
+      <footer class="hud-bottom">
+        <!-- Set filter pills -->
+        <div id="set-pills" class="set-pills hidden"></div>
+
+        <!-- Hint line -->
+        <div id="hint-bar" class="hint-bar hidden">
+          Tipp: Tippe auf eine Karte, um sie bei Bedarf manuell anzupassen.
+        </div>
+
+        <!-- Main action controls -->
+        <div class="controls-row">
+          <label class="ctrl-side-btn" for="file-input" title="Foto aus Galerie oder Kamera">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="5" width="18" height="14" rx="2" />
+              <circle cx="8.5" cy="10.5" r="1.5" />
+              <path d="M21 15l-5-5L5 21" />
+            </svg>
+            <span>Foto</span>
+          </label>
+          <input id="file-input" type="file" accept="image/*" class="hidden" />
+
+          <button id="btn-shutter" class="shutter-btn" title="Snapshot / Kamera">
+            <span class="shutter-inner"></span>
+          </button>
+
+          <button id="btn-live-toggle" class="ctrl-side-btn" title="Live-Erkennung umschalten">
+            <span id="live-dot" class="live-dot"></span>
+            <span id="live-label">Live</span>
+          </button>
+        </div>
+      </footer>
+
+      <!-- Samples drawer -->
+      <div id="samples-modal" class="modal hidden" role="dialog" aria-modal="true">
+        <div class="modal-backdrop"></div>
+        <div class="modal-sheet">
+          <div class="modal-header">
+            <h2>Testfotos</h2>
+            <button id="btn-close-samples" class="close-btn" aria-label="Schliessen">✕</button>
+          </div>
+          <div id="samples-list" class="samples-grid"></div>
+        </div>
+      </div>
+
+      <!-- Card editor bottom sheet -->
+      <div id="card-modal" class="modal hidden" role="dialog" aria-modal="true">
+        <div class="modal-backdrop"></div>
+        <div class="modal-sheet">
+          <div class="modal-header">
+            <h2 id="card-modal-title">Karte anpassen</h2>
+            <button id="btn-close-card" class="close-btn" aria-label="Schliessen">✕</button>
+          </div>
+          <div id="card-editor-body" class="card-editor-body"></div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

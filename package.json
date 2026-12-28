@@ -1,0 +1,17 @@
+{
+  "name": "set-finder-app",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "tsc && vite build",
+    "preview": "vite preview --host",
+    "test:cv": "node scripts/test-cv.ts"
+  },
+  "devDependencies": {
+    "jpeg-js": "^0.4.4",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}
