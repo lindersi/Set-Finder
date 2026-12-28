@@ -375,10 +375,10 @@ export function classifyWarpedCard(
   if (medG > medR * 1.05 && medG > medB * 1.02) {
     color = 'green';
   } else {
-    // Red has high normalized R (>= 0.62) and large R-B difference (>= 0.36).
-    // Purple is darker in R (<= 0.56) and has smaller R-B difference (<= 0.25), even under warm lighting.
+    // Red has high normalized R (>= 0.62) and clear R-B difference (>= 0.20), even on thin/low-res outlines.
+    // Purple is darker in R (<= 0.54) and has smaller or negative R-B difference (<= 0.17), even under warm lighting.
     const rMinusB = medR - medB;
-    if (medR >= 0.60 && rMinusB >= 0.34) {
+    if (medR >= 0.62 && rMinusB >= 0.20) {
       color = 'red';
     } else {
       color = 'purple';
@@ -429,7 +429,7 @@ export function classifyWarpedCard(
   let shading: CardShading;
   if (interiorInkRatio >= 0.76 && meanInteriorDarkness >= 0.34) {
     shading = 'solid';
-  } else if (interiorInkRatio <= 0.12 && meanInteriorDarkness <= 0.12) {
+  } else if (interiorInkRatio <= 0.16 && meanInteriorDarkness <= 0.11 && stripeEnergy < 0.032) {
     shading = 'empty';
   } else {
     shading = 'striped';
@@ -521,18 +521,18 @@ export function classifyWarpedCard(
 
   let shape: CardShape;
   // With full boundary convex hull:
-  // - Diamond: extent ~0.50-0.61, solidity ~0.97-1.0, tipWidthRatio ~0.35-0.48
-  // - Oval:    extent ~0.88-0.94, solidity ~0.98-1.0, tipWidthRatio ~0.82-0.93
+  // - Diamond: extent ~0.50-0.63, solidity ~0.97-1.0, tipWidthRatio ~0.35-0.58
+  // - Oval:    extent ~0.78-0.94, solidity ~0.975-1.0, tipWidthRatio ~0.75-0.93
   // - Squiggle: concavity drops solidity (<0.965) and extent (~0.70-0.87)
-  if (avgExtent <= 0.63 && avgSolidity >= 0.94 && avgTipWidthRatio < 0.54) {
+  if (avgExtent <= 0.65 && avgSolidity >= 0.94 && avgTipWidthRatio < 0.62) {
     shape = 'diamond';
-  } else if (avgSolidity >= 0.975 && avgExtent >= 0.87) {
+  } else if (avgSolidity >= 0.975 && avgExtent >= 0.78 && avgTipWidthRatio >= 0.68) {
     shape = 'oval';
   } else if (avgSolidity < 0.972 || avgWaveAsym >= 0.055) {
     shape = 'squiggle';
   } else if (avgExtent >= 0.84) {
     shape = 'oval';
-  } else if (avgExtent <= 0.65 && avgTipWidthRatio < 0.56) {
+  } else if (avgExtent <= 0.65 && avgTipWidthRatio < 0.62) {
     shape = 'diamond';
   } else {
     shape = 'squiggle';

@@ -17,6 +17,24 @@ const SET_6_EXPECTED = [
   'r2sr', 'g2ln', 'r1vo',
 ].sort();
 
+const SET_7_EXPECTED = [
+  'r2lr', 'g3vo', 'g1lo',
+  'r3ln', 'g3lo', 'r3vn',
+  'v1ln', 'g2vn', 'v3vr',
+].sort();
+
+const SET_8_EXPECTED = [
+  'r2sn', 'g2lr', 'g3lr',
+  'r3lo', 'r1sr', 'v1vo',
+  'g1ln', 'r2so', 'v2vn',
+].sort();
+
+const SET_9_EXPECTED = [
+  'v3vn', 'g2sn', 'r1ln', 'g1sr',
+  'v3vo', 'r2sr', 'g1lr', 'v1so',
+  'r2vn', 'v2vr', 'g2ln', 'r1sn',
+].sort();
+
 const TESTS: { file: string; expectedCards: string[]; expectedSetCount: number }[] = [
   { file: 'Set-1_weiss-eng-gerade.jpg', expectedCards: SET_1_TO_5_EXPECTED, expectedSetCount: 3 },
   { file: 'Set-2_dunkel-lose-gerade.jpg', expectedCards: SET_1_TO_5_EXPECTED, expectedSetCount: 3 },
@@ -24,6 +42,9 @@ const TESTS: { file: string; expectedCards: string[]; expectedSetCount: number }
   { file: 'Set-4_dunkel-lose-schief.jpg', expectedCards: SET_1_TO_5_EXPECTED, expectedSetCount: 3 },
   { file: 'Set-5_dunkel-ungeordnet.jpg', expectedCards: SET_1_TO_5_EXPECTED, expectedSetCount: 3 },
   { file: 'Set-6_holztisch-gerade.jpg', expectedCards: SET_6_EXPECTED, expectedSetCount: 1 },
+  { file: 'Set-7_tischdecke-eng-1.jpg', expectedCards: SET_7_EXPECTED, expectedSetCount: 2 },
+  { file: 'Set-8_tischdecke-eng-2.jpg', expectedCards: SET_8_EXPECTED, expectedSetCount: 3 },
+  { file: 'Set-9_tischdecke-12.jpg', expectedCards: SET_9_EXPECTED, expectedSetCount: 3 },
 ];
 
 const samplesDir = path.resolve('public/samples');

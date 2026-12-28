@@ -22,6 +22,9 @@ interface SampleItem {
 
 const SAMPLES: SampleItem[] = [
   { name: 'Holztisch (9 Karten)', file: './samples/Set-6_holztisch-gerade.jpg' },
+  { name: 'Tischdecke, 12 Karten', file: './samples/Set-9_tischdecke-12.jpg' },
+  { name: 'Tischdecke, eng 1 (9)', file: './samples/Set-7_tischdecke-eng-1.jpg' },
+  { name: 'Tischdecke, eng 2 (9)', file: './samples/Set-8_tischdecke-eng-2.jpg' },
   { name: 'Dunkel, gerade (12)', file: './samples/Set-2_dunkel-lose-gerade.jpg' },
   { name: 'Schräg / Perspektive', file: './samples/Set-4_dunkel-lose-schief.jpg' },
   { name: 'Ungeordnet (12)', file: './samples/Set-5_dunkel-ungeordnet.jpg' },

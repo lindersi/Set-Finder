@@ -5,6 +5,7 @@ export interface CardCandidate {
   quad: [Point, Point, Point, Point];
   area: number;
   center: Point;
+  splitChildren?: CardCandidate[];
 }
 
 /** Downscale RGBA buffer using box/bilinear sampling so max(w, h) <= maxDim */
@@ -41,40 +42,229 @@ export function downscaleRgba(
   return { data: out, width: dstW, height: dstH, scale };
 }
 
-/** Otsu threshold on a 0..255 grayscale array */
-function otsuThreshold(gray: Uint8Array): number {
-  const hist = new Int32Array(256);
-  for (let i = 0; i < gray.length; i++) hist[gray[i]]++;
-
-  const total = gray.length;
-  let sum = 0;
-  for (let i = 0; i < 256; i++) sum += i * hist[i];
-
-  let sumB = 0;
-  let wB = 0;
-  let maxVar = -1;
-  let thresh = 128;
-
-  for (let t = 0; t < 256; t++) {
-    wB += hist[t];
-    if (wB === 0) continue;
-    const wF = total - wB;
-    if (wF === 0) break;
-    sumB += t * hist[t];
-    const mB = sumB / wB;
-    const mF = (sum - sumB) / wF;
-    const between = wB * wF * (mB - mF) * (mB - mF);
-    if (between > maxVar) {
-      maxVar = between;
-      thresh = t;
+/** Compute 2D integral image of a Uint8Array (size (w+1) x (h+1)) */
+function computeIntegral(arr: Uint8Array, w: number, h: number): Float64Array {
+  const integ = new Float64Array((w + 1) * (h + 1));
+  const stride = w + 1;
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    const rowOff = (y + 1) * stride;
+    const prevOff = y * stride;
+    const srcOff = y * w;
+    for (let x = 0; x < w; x++) {
+      rowSum += arr[srcOff + x];
+      integ[rowOff + x + 1] = integ[prevOff + x + 1] + rowSum;
     }
   }
-  return thresh;
+  return integ;
+}
+
+function boxMean(integ: Float64Array, w: number, h: number, x: number, y: number, r: number): number {
+  const x0 = Math.max(0, x - r);
+  const y0 = Math.max(0, y - r);
+  const x1 = Math.min(w, x + r + 1);
+  const y1 = Math.min(h, y + r + 1);
+  const stride = w + 1;
+  const sum =
+    integ[y1 * stride + x1] -
+    integ[y0 * stride + x1] -
+    integ[y1 * stride + x0] +
+    integ[y0 * stride + x0];
+  return sum / ((x1 - x0) * (y1 - y0));
+}
+
+interface RawComponent {
+  pixels: number[];
+  boundaryPts: Point[];
+  hull: Point[];
+  hullArea: number;
+  rect: ReturnType<typeof minAreaRect>;
+  aspect: number;
+  rectangularity: number;
+  center: Point;
+  touchesBorder: boolean;
+}
+
+function buildComponentFromPixels(
+  pixels: number[],
+  w: number,
+  h: number,
+  touchesBorder: boolean
+): RawComponent | null {
+  if (pixels.length < 30) return null;
+  // Extract boundary-like extremes per row & col (fast convex hull input)
+  let minX = w, maxX = 0, minY = h, maxY = 0;
+  for (let i = 0; i < pixels.length; i++) {
+    const p = pixels[i];
+    const x = p % w;
+    const y = (p - x) / w;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+  const rowMin = new Int32Array(bh).fill(w);
+  const rowMax = new Int32Array(bh).fill(-1);
+  for (let i = 0; i < pixels.length; i++) {
+    const p = pixels[i];
+    const x = p % w;
+    const y = (p - x) / w - minY;
+    if (x < rowMin[y]) rowMin[y] = x;
+    if (x > rowMax[y]) rowMax[y] = x;
+  }
+  const boundaryPts: Point[] = [];
+  for (let dy = 0; dy < bh; dy++) {
+    if (rowMax[dy] >= 0) {
+      boundaryPts.push({ x: rowMin[dy], y: minY + dy });
+      if (rowMax[dy] !== rowMin[dy]) {
+        boundaryPts.push({ x: rowMax[dy], y: minY + dy });
+      }
+    }
+  }
+  const hull = convexHull(boundaryPts);
+  if (hull.length < 4) return null;
+  const rect = minAreaRect(hull);
+  if (rect.area <= 0) return null;
+  const hullArea = polygonArea(hull);
+  const rectangularity = hullArea / rect.area;
+  const longSide = Math.max(rect.width, rect.height);
+  const shortSide = Math.min(rect.width, rect.height);
+  if (shortSide < 16) return null;
+  const aspect = longSide / shortSide;
+  const center = {
+    x: (rect.corners[0].x + rect.corners[1].x + rect.corners[2].x + rect.corners[3].x) * 0.25,
+    y: (rect.corners[0].y + rect.corners[1].y + rect.corners[2].y + rect.corners[3].y) * 0.25,
+  };
+  return {
+    pixels,
+    boundaryPts,
+    hull,
+    hullArea,
+    rect,
+    aspect,
+    rectangularity,
+    center,
+    touchesBorder,
+  };
+}
+
+/**
+ * Splits a merged component of 2+ touching cards perpendicular to its minAreaRect long axis,
+ * choosing the cut at the best combination of narrowest neck and darkest crease.
+ */
+function splitMergedComponent(
+  comp: RawComponent,
+  smooth: Uint8Array,
+  w: number,
+  h: number
+): { left: RawComponent; right: RawComponent; cutWidthNorm: number; cutBrightNorm: number } | null {
+  const { rect, pixels } = comp;
+  // Unit vector along the LONG side of rect
+  const c0 = rect.corners[0];
+  const c1 = rect.corners[1];
+  const c2 = rect.corners[2];
+  const e01 = dist(c0, c1);
+  const e12 = dist(c1, c2);
+  let ux: number, uy: number, S: number;
+  if (e01 >= e12) {
+    ux = (c1.x - c0.x) / e01;
+    uy = (c1.y - c0.y) / e01;
+    S = e12;
+  } else {
+    ux = (c2.x - c1.x) / e12;
+    uy = (c2.y - c1.y) / e12;
+    S = e01;
+  }
+  const vx = -uy;
+  const vy = ux;
+
+  let minU = Infinity, maxU = -Infinity;
+  const us = new Float32Array(pixels.length);
+  const vs = new Float32Array(pixels.length);
+  let totalSmooth = 0;
+
+  for (let i = 0; i < pixels.length; i++) {
+    const p = pixels[i];
+    const x = p % w;
+    const y = (p - x) / w;
+    const u = x * ux + y * uy;
+    const v = x * vx + y * vy;
+    us[i] = u;
+    vs[i] = v;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    totalSmooth += smooth[p];
+  }
+
+  const spanU = maxU - minU;
+  const numBins = Math.max(20, Math.round(spanU));
+  const binMinV = new Float32Array(numBins).fill(Infinity);
+  const binMaxV = new Float32Array(numBins).fill(-Infinity);
+  const binCount = new Int32Array(numBins);
+  const binSmoothSum = new Float64Array(numBins);
+
+  for (let i = 0; i < pixels.length; i++) {
+    const b = Math.min(numBins - 1, Math.max(0, Math.floor(((us[i] - minU) / spanU) * numBins)));
+    binCount[b]++;
+    binSmoothSum[b] += smooth[pixels[i]];
+    if (vs[i] < binMinV[b]) binMinV[b] = vs[i];
+    if (vs[i] > binMaxV[b]) binMaxV[b] = vs[i];
+  }
+
+  const meanSmooth = totalSmooth / Math.max(1, pixels.length);
+  const bStart = Math.floor(numBins * 0.28);
+  const bEnd = Math.ceil(numBins * 0.72);
+
+  let bestBin = Math.floor(numBins * 0.5);
+  let bestCost = Infinity;
+  let bestWidthNorm = 1;
+  let bestBrightNorm = 1;
+
+  for (let b = bStart; b <= bEnd; b++) {
+    // 3-bin smoothed neck width and brightness
+    let spanSum = 0;
+    let smSum = 0;
+    let cntSum = 0;
+    let kCount = 0;
+    for (let k = Math.max(0, b - 1); k <= Math.min(numBins - 1, b + 1); k++) {
+      const span = binCount[k] > 0 ? binMaxV[k] - binMinV[k] + 1 : 0;
+      spanSum += span;
+      smSum += binSmoothSum[k];
+      cntSum += binCount[k];
+      kCount++;
+    }
+    const widthNorm = (spanSum / kCount) / Math.max(1, S);
+    const brightNorm = cntSum > 0 ? (smSum / cntSum) / Math.max(1, meanSmooth) : 0.5;
+    const centerPen = Math.abs(b / numBins - 0.5);
+    const cost = widthNorm * 1.1 + brightNorm * 1.4 + centerPen * 0.35;
+    if (cost < bestCost) {
+      bestCost = cost;
+      bestBin = b;
+      bestWidthNorm = widthNorm;
+      bestBrightNorm = brightNorm;
+    }
+  }
+
+  const uCut = minU + ((bestBin + 0.5) / numBins) * spanU;
+  const leftPx: number[] = [];
+  const rightPx: number[] = [];
+  for (let i = 0; i < pixels.length; i++) {
+    if (us[i] < uCut - 1) leftPx.push(pixels[i]);
+    else if (us[i] > uCut + 1) rightPx.push(pixels[i]);
+  }
+
+  const cLeft = buildComponentFromPixels(leftPx, w, h, comp.touchesBorder);
+  const cRight = buildComponentFromPixels(rightPx, w, h, comp.touchesBorder);
+  if (!cLeft || !cRight) return null;
+  return { left: cLeft, right: cRight, cutWidthNorm: bestWidthNorm, cutBrightNorm: bestBrightNorm };
 }
 
 /**
  * Primary card detector: segments bright, low-saturation card rectangles on dark/wood/textured backgrounds.
- * Returns card quads in the downscaled coordinate space, plus whether a giant bright region (white table) was seen.
+ * Uses local adaptive contrast (via integral image) so uneven lighting and tablecloth glare do not merge with cards,
+ * and splits merged pairs of touching cards.
  */
 function detectBrightCards(
   rgba: Uint8ClampedArray,
@@ -82,16 +272,17 @@ function detectBrightCards(
   h: number
 ): { candidates: CardCandidate[]; hasGiantWhiteRegion: boolean } {
   const n = w * h;
-  // Paper score: high luminance, penalized if high color saturation (rejects bright red blankets/polka dots)
+  // Paper whiteness score: min(R,G,B) penalizes colored backgrounds (green tablecloth, wood, red fabric)
+  // while staying high on white cards even under warm tungsten lighting.
   const score = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
     const idx = i * 4;
     const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-    // Warm-lit white cards can have chroma ~35-55; bright red fabric has chroma > 95
-    const penalty = Math.max(0, chroma - 55) * 1.1;
-    score[i] = Math.max(0, Math.min(255, Math.round(lum - penalty)));
+    const minC = Math.min(r, g, b);
+    const maxC = Math.max(r, g, b);
+    const chroma = maxC - minC;
+    const penalty = Math.max(0, chroma - 35) * 0.55;
+    score[i] = Math.max(0, Math.min(255, Math.round(minC - penalty)));
   }
 
   // 3x3 box blur to smooth wood grain & noise
@@ -114,21 +305,38 @@ function detectBrightCards(
     }
   }
 
-  const otsu = otsuThreshold(smooth);
-  const thresh = Math.max(85, Math.min(205, otsu + 4));
+  const integ = computeIntegral(smooth, w, h);
+  const rad = Math.round(Math.max(w, h) * 0.14);
 
   const mask = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    if (smooth[i] >= thresh) mask[i] = 1;
-  }
-
-  // 1px erosion to break thin bridges (e.g. wood highlights between cards)
-  const eroded = new Uint8Array(n);
   for (let y = 1; y < h - 1; y++) {
     const row = y * w;
     for (let x = 1; x < w - 1; x++) {
       const p = row + x;
-      if (mask[p] && mask[p - 1] && mask[p + 1] && mask[p - w] && mask[p + w]) {
+      const localM = boxMean(integ, w, h, x, y, rad);
+      if (smooth[p] >= localM + 14 && smooth[p] >= 72) {
+        mask[p] = 1;
+      }
+    }
+  }
+
+  // 2px cross erosion to break thin bridges between barely touching cards or specular highlights
+  const eroded = new Uint8Array(n);
+  for (let y = 2; y < h - 2; y++) {
+    const row = y * w;
+    for (let x = 2; x < w - 2; x++) {
+      const p = row + x;
+      if (
+        mask[p] &&
+        mask[p - 1] &&
+        mask[p + 1] &&
+        mask[p - w] &&
+        mask[p + w] &&
+        mask[p - 2] &&
+        mask[p + 2] &&
+        mask[p - 2 * w] &&
+        mask[p + 2 * w]
+      ) {
         eroded[p] = 1;
       }
     }
@@ -141,12 +349,12 @@ function detectBrightCards(
   const minCardArea = imgArea * 0.0025;
   const maxCardArea = imgArea * 0.16;
 
-  const candidates: CardCandidate[] = [];
+  const rawComps: RawComponent[] = [];
   let hasGiantWhiteRegion = false;
   let nextLabel = 1;
 
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
+  for (let y = 2; y < h - 2; y++) {
+    for (let x = 2; x < w - 2; x++) {
       const start = y * w + x;
       if (!eroded[start] || labels[start] !== 0) continue;
 
@@ -157,53 +365,38 @@ function detectBrightCards(
 
       let count = 0;
       let touchesBorder = false;
-      const boundaryPts: Point[] = [];
+      const pixels: number[] = [];
 
       while (qH < qT) {
         const cur = queue[qH++];
         count++;
+        pixels.push(cur);
         const cx = cur % w;
         const cy = (cur - cx) / w;
-        if (cx <= 2 || cx >= w - 3 || cy <= 2 || cy >= h - 3) {
+        if (cx <= 3 || cx >= w - 4 || cy <= 3 || cy >= h - 4) {
           touchesBorder = true;
         }
 
-        let isBoundary = false;
         const n0 = cur - 1;
         const n1 = cur + 1;
         const n2 = cur - w;
         const n3 = cur + w;
 
-        if (cx > 0 && eroded[n0]) {
-          if (labels[n0] === 0) {
-            labels[n0] = label;
-            queue[qT++] = n0;
-          }
-        } else isBoundary = true;
-
-        if (cx < w - 1 && eroded[n1]) {
-          if (labels[n1] === 0) {
-            labels[n1] = label;
-            queue[qT++] = n1;
-          }
-        } else isBoundary = true;
-
-        if (cy > 0 && eroded[n2]) {
-          if (labels[n2] === 0) {
-            labels[n2] = label;
-            queue[qT++] = n2;
-          }
-        } else isBoundary = true;
-
-        if (cy < h - 1 && eroded[n3]) {
-          if (labels[n3] === 0) {
-            labels[n3] = label;
-            queue[qT++] = n3;
-          }
-        } else isBoundary = true;
-
-        if (isBoundary) {
-          boundaryPts.push({ x: cx, y: cy });
+        if (cx > 0 && eroded[n0] && labels[n0] === 0) {
+          labels[n0] = label;
+          queue[qT++] = n0;
+        }
+        if (cx < w - 1 && eroded[n1] && labels[n1] === 0) {
+          labels[n1] = label;
+          queue[qT++] = n1;
+        }
+        if (cy > 0 && eroded[n2] && labels[n2] === 0) {
+          labels[n2] = label;
+          queue[qT++] = n2;
+        }
+        if (cy < h - 1 && eroded[n3] && labels[n3] === 0) {
+          labels[n3] = label;
+          queue[qT++] = n3;
         }
       }
 
@@ -215,32 +408,97 @@ function detectBrightCards(
       if (count < minCardArea || count > maxCardArea) continue;
       if (touchesBorder && count < imgArea * 0.015) continue;
 
-      const hull = convexHull(boundaryPts);
-      if (hull.length < 4) continue;
-
-      const rect = minAreaRect(hull);
-      if (rect.area <= 0) continue;
-
-      const hullArea = polygonArea(hull);
-      const rectangularity = hullArea / rect.area;
-      // Cards under strong perspective can be trapezoidal, so allow down to 0.70
-      if (rectangularity < 0.70) continue;
-
-      const longSide = Math.max(rect.width, rect.height);
-      const shortSide = Math.min(rect.width, rect.height);
-      if (shortSide < 18) continue;
-      const aspect = longSide / shortSide;
-      if (aspect > 2.45) continue;
-
-      const quad = approximateCardQuad(hull);
-      const qArea = polygonArea(quad);
-      const center = {
-        x: (quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25,
-        y: (quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25,
-      };
-
-      candidates.push({ quad, area: qArea, center });
+      const comp = buildComponentFromPixels(pixels, w, h, touchesBorder);
+      if (comp) rawComps.push(comp);
     }
+  }
+
+  // Estimate typical single-card hullArea from well-behaved components
+  const singleLike = rawComps
+    .filter((c) => c.aspect <= 1.95 && c.rectangularity >= 0.84)
+    .map((c) => c.hullArea)
+    .sort((a, b) => a - b);
+  const globalMedHullArea =
+    singleLike.length >= 2
+      ? singleLike[Math.floor(singleLike.length * 0.5)]
+      : rawComps.length > 0
+      ? rawComps.map((c) => c.hullArea).sort((a, b) => a - b)[Math.floor(rawComps.length * 0.4)]
+      : 0;
+
+  const makeCandidate = (comp: RawComponent, splitChildren?: CardCandidate[]): CardCandidate | null => {
+    // Cards under strong perspective can be trapezoidal, so allow down to 0.70
+    if (comp.rectangularity < 0.70) return null;
+    if (comp.aspect > 2.45 && !splitChildren) return null;
+
+    // Expand quad slightly outward by 2.5px to compensate for 2px erosion
+    const rawQuad = approximateCardQuad(comp.hull);
+    const cx = (rawQuad[0].x + rawQuad[1].x + rawQuad[2].x + rawQuad[3].x) * 0.25;
+    const cy = (rawQuad[0].y + rawQuad[1].y + rawQuad[2].y + rawQuad[3].y) * 0.25;
+    const quad = rawQuad.map((pt) => {
+      const dx = pt.x - cx;
+      const dy = pt.y - cy;
+      const len = Math.hypot(dx, dy) || 1;
+      return { x: pt.x + (dx / len) * 2.5, y: pt.y + (dy / len) * 2.5 };
+    }) as [Point, Point, Point, Point];
+
+    const qArea = polygonArea(quad);
+    return { quad, area: qArea, center: { x: cx, y: cy }, splitChildren };
+  };
+
+  // Recursively build candidate (with optional splitChildren for touching cards)
+  const buildWithSplit = (comp: RawComponent, depth: number): CardCandidate | null => {
+    // Compute local median hullArea of up to 3 nearest single-like neighbors (perspective-safe)
+    let localMedArea = globalMedHullArea;
+    if (rawComps.length >= 4) {
+      const nbrs = rawComps
+        .filter((o) => o !== comp && o.aspect <= 1.95 && o.rectangularity >= 0.84)
+        .sort((a, b) => dist(a.center, comp.center) - dist(b.center, comp.center))
+        .slice(0, 3)
+        .map((o) => o.hullArea)
+        .sort((a, b) => a - b);
+      if (nbrs.length >= 2) {
+        localMedArea = nbrs[Math.floor(nbrs.length * 0.5)];
+      }
+    }
+
+    const isElongatedMerged = comp.aspect > 2.02 && comp.hullArea >= localMedArea * 1.25;
+    const isLargeMerged =
+      localMedArea > 0 &&
+      (comp.hullArea > localMedArea * 1.55 ||
+        (comp.hullArea > localMedArea * 1.38 && comp.rectangularity < 0.85));
+
+    if (depth < 2 && (isElongatedMerged || isLargeMerged)) {
+      const split = splitMergedComponent(comp, smooth, w, h);
+      const hasNeckOrCrease =
+        split !== null &&
+        (isElongatedMerged ||
+          comp.rectangularity < 0.85 ||
+          split.cutWidthNorm < 0.86 ||
+          split.cutBrightNorm < 0.90);
+      if (
+        split &&
+        hasNeckOrCrease &&
+        split.left.hullArea >= minCardArea &&
+        split.right.hullArea >= minCardArea &&
+        split.left.rectangularity >= 0.72 &&
+        split.right.rectangularity >= 0.72
+      ) {
+        const leftCand = buildWithSplit(split.left, depth + 1);
+        const rightCand = buildWithSplit(split.right, depth + 1);
+        if (leftCand && rightCand) {
+          // Keep parent candidate with splitChildren so analyzer can verify both halves are valid cards
+          return makeCandidate(comp, [leftCand, rightCand]);
+        }
+      }
+    }
+
+    return makeCandidate(comp);
+  };
+
+  const candidates: CardCandidate[] = [];
+  for (const comp of rawComps) {
+    const cand = buildWithSplit(comp, 0);
+    if (cand) candidates.push(cand);
   }
 
   // Filter area outliers relative to median of top candidates (allowing 5x range for strong perspective)
@@ -515,9 +773,9 @@ export function detectCardCandidates(
     if (!isDup) deduped.push(c);
   }
 
-  // Map quads back to original image coordinates
+  // Map quads back to original image coordinates (recursively for splitChildren)
   const inv = 1 / scale;
-  return deduped.map((c) => {
+  const scaleCandidate = (c: CardCandidate): CardCandidate => {
     const scaledQuad: [Point, Point, Point, Point] = [
       { x: c.quad[0].x * inv, y: c.quad[0].y * inv },
       { x: c.quad[1].x * inv, y: c.quad[1].y * inv },
@@ -528,6 +786,8 @@ export function detectCardCandidates(
       quad: scaledQuad,
       area: c.area * inv * inv,
       center: { x: c.center.x * inv, y: c.center.y * inv },
+      splitChildren: c.splitChildren?.map(scaleCandidate),
     };
-  });
+  };
+  return deduped.map(scaleCandidate);
 }
