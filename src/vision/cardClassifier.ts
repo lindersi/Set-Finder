@@ -341,7 +341,6 @@ export function classifyWarpedCard(
   const refW = blobs[0].w;
   const validBlobs = blobs
     .filter((b) => b.filledArea >= refArea * 0.48 && b.w >= refW * 0.65)
-    .slice(0, 3)
     .sort((a, b) => a.minY - b.minY);
 
   if (validBlobs.length === 0 || validBlobs.length > 3) {

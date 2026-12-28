@@ -150,6 +150,475 @@ function buildComponentFromPixels(
   };
 }
 
+interface DetectedSymbol {
+  cx: number;
+  cy: number;
+  theta: number; // major-axis angle in [0, PI)
+  symL: number;  // major-axis length
+  symS: number;  // minor-axis width
+  area: number;
+  color: 'red' | 'green' | 'purple';
+  rgbN: [number, number, number];
+}
+
+function percentileNum(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = values.slice().sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor(sorted.length * p)))];
+}
+
+function angleDiffModPi(a: number, b: number): number {
+  let d = Math.abs(a - b) % Math.PI;
+  if (d > Math.PI * 0.5) d = Math.PI - d;
+  return d;
+}
+
+function meanAngleModPi(angles: number[]): number {
+  let sx = 0, sy = 0;
+  for (const a of angles) {
+    sx += Math.cos(2 * a);
+    sy += Math.sin(2 * a);
+  }
+  let res = 0.5 * Math.atan2(sy, sx);
+  if (res < 0) res += Math.PI;
+  return res;
+}
+
+/**
+ * Finds all Set symbol groups inside a bright connected region (which may contain 1, 2, or many touching cards).
+ * Returns oriented card quads—one per distinct symbol group—or null if fewer than 2 groups are found.
+ */
+function splitRegionBySymbolGroups(
+  pixels: number[],
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number
+): CardCandidate[] | null {
+  if (pixels.length < 150) return null;
+
+  // 1. Compute bounding box of the bright region
+  let minX = w, maxX = 0, minY = h, maxY = 0;
+  for (let i = 0; i < pixels.length; i++) {
+    const p = pixels[i];
+    const x = p % w;
+    const y = (p - x) / w;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+  if (bw < 24 || bh < 24) return null;
+
+  // 2. Hole-fill the bright region mask so dark/solid symbols inside the cards are included
+  const pw = bw + 2;
+  const ph = bh + 2;
+  const regionMask = new Uint8Array(pw * ph);
+  const bgRs: number[] = [];
+  const bgGs: number[] = [];
+  const bgBs: number[] = [];
+  const sampleStep = Math.max(1, Math.floor(pixels.length / 400));
+
+  for (let i = 0; i < pixels.length; i++) {
+    const p = pixels[i];
+    const x = (p % w) - minX + 1;
+    const y = (p - (p % w)) / w - minY + 1;
+    regionMask[y * pw + x] = 1;
+    if (i % sampleStep === 0) {
+      const idx = p * 4;
+      bgRs.push(rgba[idx]);
+      bgGs.push(rgba[idx + 1]);
+      bgBs.push(rgba[idx + 2]);
+    }
+  }
+
+  // BFS from (0, 0) on regionMask == 0 to find exterior
+  const outside = new Uint8Array(pw * ph);
+  const fQueue = new Int32Array(pw * ph);
+  let fH = 0, fT = 0;
+  outside[0] = 1;
+  fQueue[fT++] = 0;
+  while (fH < fT) {
+    const cur = fQueue[fH++];
+    const fx = cur % pw;
+    const fy = (cur - fx) / pw;
+    if (fx > 0 && !outside[cur - 1] && !regionMask[cur - 1]) {
+      outside[cur - 1] = 1;
+      fQueue[fT++] = cur - 1;
+    }
+    if (fx < pw - 1 && !outside[cur + 1] && !regionMask[cur + 1]) {
+      outside[cur + 1] = 1;
+      fQueue[fT++] = cur + 1;
+    }
+    if (fy > 0 && !outside[cur - pw] && !regionMask[cur - pw]) {
+      outside[cur - pw] = 1;
+      fQueue[fT++] = cur - pw;
+    }
+    if (fy < ph - 1 && !outside[cur + pw] && !regionMask[cur + pw]) {
+      outside[cur + pw] = 1;
+      fQueue[fT++] = cur + pw;
+    }
+  }
+
+  // Estimate local paper white balance from bright pixels in this region
+  const bgR = Math.max(80, percentileNum(bgRs, 0.72));
+  const bgG = Math.max(80, percentileNum(bgGs, 0.72));
+  const bgB = Math.max(80, percentileNum(bgBs, 0.72));
+
+  // 3. Extract ink pixels strictly inside the hole-filled region (2px inset from exterior)
+  const inkMask = new Uint8Array(bw * bh);
+  const inkStr = new Float32Array(bw * bh);
+  for (let sy = 2; sy < bh - 2; sy++) {
+    for (let sx = 2; sx < bw - 2; sx++) {
+      const pi = (sy + 1) * pw + (sx + 1);
+      if (
+        outside[pi] ||
+        outside[pi - 1] ||
+        outside[pi + 1] ||
+        outside[pi - pw] ||
+        outside[pi + pw] ||
+        outside[pi - 2] ||
+        outside[pi + 2] ||
+        outside[pi - 2 * pw] ||
+        outside[pi + 2 * pw]
+      ) {
+        continue;
+      }
+      const gx = minX + sx;
+      const gy = minY + sy;
+      const idx = (gy * w + gx) * 4;
+      const r = Math.min(1.15, rgba[idx] / bgR);
+      const g = Math.min(1.15, rgba[idx + 1] / bgG);
+      const b = Math.min(1.15, rgba[idx + 2] / bgB);
+      const minC = Math.min(r, g, b);
+      const maxC = Math.max(r, g, b);
+      const darkness = Math.max(0, 1 - minC);
+      const chroma = maxC - minC;
+      const strength = Math.max(darkness, chroma * 0.85);
+      const li = sy * bw + sx;
+      inkStr[li] = strength;
+      if (strength > 0.20) {
+        inkMask[li] = 1;
+      }
+    }
+  }
+
+  // 4. Rotation-invariant 1px (3x3) dilation to merge stripes of striped symbols at ANY angle
+  // without bridging the larger gap between stacked symbols
+  const dil = new Uint8Array(bw * bh);
+  for (let sy = 1; sy < bh - 1; sy++) {
+    const row = sy * bw;
+    for (let sx = 1; sx < bw - 1; sx++) {
+      if (inkMask[row + sx]) {
+        dil[row - bw + sx - 1] = 1;
+        dil[row - bw + sx] = 1;
+        dil[row - bw + sx + 1] = 1;
+        dil[row + sx - 1] = 1;
+        dil[row + sx] = 1;
+        dil[row + sx + 1] = 1;
+        dil[row + bw + sx - 1] = 1;
+        dil[row + bw + sx] = 1;
+        dil[row + bw + sx + 1] = 1;
+      }
+    }
+  }
+
+  // 5. Connected components on dilated ink to find individual symbols
+  const sLabels = new Int32Array(bw * bh);
+  const sQueue = new Int32Array(bw * bh);
+  let nextL = 1;
+  const imgArea = w * h;
+  const symbols: DetectedSymbol[] = [];
+
+  for (let sy = 1; sy < bh - 1; sy++) {
+    for (let sx = 1; sx < bw - 1; sx++) {
+      const start = sy * bw + sx;
+      if (!dil[start] || sLabels[start] !== 0) continue;
+      const lbl = nextL++;
+      let qH = 0, qT = 0;
+      sQueue[qT++] = start;
+      sLabels[start] = lbl;
+
+      const pts: Point[] = [];
+      const inkIdx: number[] = [];
+
+      while (qH < qT) {
+        const cur = sQueue[qH++];
+        const lx = cur % bw;
+        const ly = (cur - lx) / bw;
+        if (inkMask[cur]) inkIdx.push(cur);
+
+        let isB = false;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = ly + dy;
+          if (ny < 0 || ny >= bh) {
+            isB = true;
+            continue;
+          }
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = lx + dx;
+            if (nx < 0 || nx >= bw) {
+              isB = true;
+              continue;
+            }
+            const np = ny * bw + nx;
+            if (dil[np]) {
+              if (sLabels[np] === 0) {
+                sLabels[np] = lbl;
+                sQueue[qT++] = np;
+              }
+            } else {
+              isB = true;
+            }
+          }
+        }
+        if (isB) pts.push({ x: minX + lx, y: minY + ly });
+      }
+
+      if (inkIdx.length < 25 || pts.length < 8) continue;
+
+      // Use PCA (second central moments) on the symbol's ink pixels to get the TRUE major axis!
+      // Unlike minAreaRect (which aligns to a diamond's diagonal edge, off by ~24 deg),
+      // PCA gives the exact symmetry axis for ovals, squiggles, AND diamonds.
+      let sumX = 0, sumY = 0;
+      for (let k = 0; k < inkIdx.length; k++) {
+        const li = inkIdx[k];
+        const lx = li % bw;
+        const ly = (li - lx) / bw;
+        sumX += lx;
+        sumY += ly;
+      }
+      const meanX = sumX / inkIdx.length;
+      const meanY = sumY / inkIdx.length;
+      let mu20 = 0, mu02 = 0, mu11 = 0;
+      for (let k = 0; k < inkIdx.length; k++) {
+        const li = inkIdx[k];
+        const dx = (li % bw) - meanX;
+        const dy = (li - (li % bw)) / bw - meanY;
+        mu20 += dx * dx;
+        mu02 += dy * dy;
+        mu11 += dx * dy;
+      }
+      let theta = 0.5 * Math.atan2(2 * mu11, mu20 - mu02);
+      theta = ((theta % Math.PI) + Math.PI) % Math.PI;
+
+      const ux = Math.cos(theta);
+      const uy = Math.sin(theta);
+      const vx = -uy;
+      const vy = ux;
+      let minU = Infinity, maxU = -Infinity;
+      let minV = Infinity, maxV = -Infinity;
+      for (let k = 0; k < pts.length; k++) {
+        const px = pts[k].x;
+        const py = pts[k].y;
+        const u = px * ux + py * uy;
+        const v = px * vx + py * vy;
+        if (u < minU) minU = u;
+        if (u > maxU) maxU = u;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+      const symL = maxU - minU;
+      const symS = maxV - minV;
+      if (symS < 7 || symL < 16) continue;
+      const aspect = symL / symS;
+      const area = symL * symS;
+      if (aspect < 1.15 || aspect > 3.6) continue;
+      if (area < imgArea * 0.0004 || area > imgArea * 0.04) continue;
+
+      const midU = (minU + maxU) * 0.5;
+      const midV = (minV + maxV) * 0.5;
+      const cx = midU * ux + midV * vx;
+      const cy = midU * uy + midV * vy;
+
+      // Coarse ink color from strongest 35% ink pixels
+      const strengths = inkIdx.map((li) => ({ li, s: inkStr[li] })).sort((a, b) => b.s - a.s);
+      const topN = Math.max(8, Math.floor(strengths.length * 0.35));
+      const rs: number[] = [];
+      const gs: number[] = [];
+      const bs: number[] = [];
+      for (let k = 0; k < topN; k++) {
+        const li = strengths[k].li;
+        const lx = li % bw;
+        const ly = (li - lx) / bw;
+        const gIdx = ((minY + ly) * w + (minX + lx)) * 4;
+        rs.push(Math.min(1.15, rgba[gIdx] / bgR));
+        gs.push(Math.min(1.15, rgba[gIdx + 1] / bgG));
+        bs.push(Math.min(1.15, rgba[gIdx + 2] / bgB));
+      }
+      const medR = percentileNum(rs, 0.5);
+      const medG = percentileNum(gs, 0.5);
+      const medB = percentileNum(bs, 0.5);
+      let color: 'red' | 'green' | 'purple';
+      if (medG > medR * 1.05 && medG > medB * 1.02) {
+        color = 'green';
+      } else if (medR >= 0.62 && medR - medB >= 0.20) {
+        color = 'red';
+      } else {
+        color = 'purple';
+      }
+
+      symbols.push({ cx, cy, theta, symL, symS, area, color, rgbN: [medR, medG, medB] });
+    }
+  }
+
+  if (symbols.length < 2) return null;
+
+  // Filter out tiny specks if there are several symbols
+  const medL = percentileNum(symbols.map((s) => s.symL), 0.5);
+  const goodSyms = symbols.filter((s) => s.symL >= medL * 0.50 && s.symL <= medL * 1.85);
+  if (goodSyms.length < 2) return null;
+
+  // 6. Cluster symbols into card groups:
+  // Two symbols belong to the same card iff they have compatible color, similar size,
+  // parallel orientation, small lateral offset, and stacked perpendicular spacing (< 1.95 * avgS).
+  const m = goodSyms.length;
+  const visited = new Uint8Array(m);
+  const rawGroups: DetectedSymbol[][] = [];
+
+  const canLink = (a: DetectedSymbol, b: DetectedSymbol): boolean => {
+    // Compatible color (same coarse color OR close normalized RGB)
+    const rgbDist = Math.hypot(
+      a.rgbN[0] - b.rgbN[0],
+      a.rgbN[1] - b.rgbN[1],
+      a.rgbN[2] - b.rgbN[2]
+    );
+    if (a.color !== b.color && rgbDist > 0.14) return false;
+
+    const sizeRatio = Math.max(a.symL, b.symL) / Math.max(1, Math.min(a.symL, b.symL));
+    if (sizeRatio > 1.42) return false;
+
+    if (angleDiffModPi(a.theta, b.theta) > 0.46) return false; // ~26 deg
+
+    const avgTheta = meanAngleModPi([a.theta, b.theta]);
+    const ux = Math.cos(avgTheta);
+    const uy = Math.sin(avgTheta);
+    const vx = -uy;
+    const vy = ux;
+    const dx = b.cx - a.cx;
+    const dy = b.cy - a.cy;
+    const dAlong = Math.abs(dx * ux + dy * uy);
+    const dPerp = Math.abs(dx * vx + dy * vy);
+    const avgL = (a.symL + b.symL) * 0.5;
+    const avgS = (a.symS + b.symS) * 0.5;
+
+    return dAlong < avgL * 0.42 && dPerp < avgS * 1.95;
+  };
+
+  for (let i = 0; i < m; i++) {
+    if (visited[i]) continue;
+    const grp: DetectedSymbol[] = [];
+    const stack = [i];
+    visited[i] = 1;
+    while (stack.length > 0) {
+      const idx = stack.pop()!;
+      grp.push(goodSyms[idx]);
+      for (let j = 0; j < m; j++) {
+        if (!visited[j] && canLink(goodSyms[idx], goodSyms[j])) {
+          visited[j] = 1;
+          stack.push(j);
+        }
+      }
+    }
+    rawGroups.push(grp);
+  }
+
+  // If any group has > 3 symbols (e.g. two same-color cards stacked very tightly end-to-end),
+  // split it along its stacking axis at the largest gap until every group has <= 3 symbols.
+  const groups: DetectedSymbol[][] = [];
+  const splitQueue = rawGroups.slice();
+  while (splitQueue.length > 0) {
+    const grp = splitQueue.pop()!;
+    if (grp.length <= 3) {
+      groups.push(grp);
+      continue;
+    }
+    const theta = meanAngleModPi(grp.map((s) => s.theta));
+    const vx = -Math.sin(theta);
+    const vy = Math.cos(theta);
+    const sorted = grp.slice().sort((a, b) => a.cx * vx + a.cy * vy - (b.cx * vx + b.cy * vy));
+    let bestSplit = Math.floor(sorted.length / 2);
+    let maxGap = -1;
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const p1 = sorted[i].cx * vx + sorted[i].cy * vy;
+      const p2 = sorted[i + 1].cx * vx + sorted[i + 1].cy * vy;
+      const gap = p2 - p1;
+      if (gap > maxGap) {
+        maxGap = gap;
+        bestSplit = i + 1;
+      }
+    }
+    splitQueue.push(sorted.slice(0, bestSplit));
+    splitQueue.push(sorted.slice(bestSplit));
+  }
+
+  if (groups.length < 2) return null;
+
+  // 7. Build one oriented portrait CardCandidate per symbol group
+  const results: CardCandidate[] = [];
+  for (const grp of groups) {
+    const theta = meanAngleModPi(grp.map((s) => s.theta));
+    const ux = Math.cos(theta);
+    const uy = Math.sin(theta);
+    const vx = -uy;
+    const vy = ux;
+
+    let gCx = 0, gCy = 0;
+    for (const s of grp) {
+      gCx += s.cx;
+      gCy += s.cy;
+    }
+    gCx /= grp.length;
+    gCy /= grp.length;
+
+    const avgL = percentileNum(grp.map((s) => s.symL), 0.5);
+    const avgS = percentileNum(grp.map((s) => s.symS), 0.5);
+
+    // Measure actual span of symbols along v so 3-symbol cards always have comfortable vertical margin
+    let minV = Infinity, maxV = -Infinity;
+    for (const s of grp) {
+      const proj = (s.cx - gCx) * vx + (s.cy - gCy) * vy;
+      if (proj - s.symS * 0.5 < minV) minV = proj - s.symS * 0.5;
+      if (proj + s.symS * 0.5 > maxV) maxV = proj + s.symS * 0.5;
+    }
+    const symSpanV = Math.max(avgS, maxV - minV);
+
+    const cardW = avgL * 1.56;
+    const cardH = Math.max(cardW * 1.54, symSpanV + avgS * 1.15);
+    const hw = cardW * 0.5;
+    const hh = cardH * 0.5;
+
+    const rawCorners: [Point, Point, Point, Point] = [
+      { x: gCx - hw * ux - hh * vx, y: gCy - hw * uy - hh * vy },
+      { x: gCx + hw * ux - hh * vx, y: gCy + hw * uy - hh * vy },
+      { x: gCx + hw * ux + hh * vx, y: gCy + hw * uy + hh * vy },
+      { x: gCx - hw * ux + hh * vx, y: gCy - hw * uy + hh * vy },
+    ];
+    const quad = orderCardQuadPortrait(rawCorners);
+    results.push({
+      quad,
+      area: cardW * cardH,
+      center: { x: gCx, y: gCy },
+    });
+  }
+
+  // Physical non-overlap sanity check: two distinct cards cannot heavily overlap each other.
+  // If any two reconstructed cards have centers closer than 0.45 * minDim, this split is spurious.
+  for (let i = 0; i < results.length; i++) {
+    for (let j = i + 1; j < results.length; j++) {
+      const minSide = Math.sqrt(Math.min(results[i].area, results[j].area) / 1.56);
+      if (dist(results[i].center, results[j].center) < minSide * 0.65) {
+        return null;
+      }
+    }
+  }
+
+  return results;
+}
+
 /**
  * Splits a merged component of 2+ touching cards perpendicular to its minAreaRect long axis,
  * choosing the cut at the best combination of narrowest neck and darkest crease.
@@ -314,7 +783,12 @@ function detectBrightCards(
     for (let x = 1; x < w - 1; x++) {
       const p = row + x;
       const localM = boxMean(integ, w, h, x, y, rad);
-      if (smooth[p] >= localM + 14 && smooth[p] >= 72) {
+      const idx = p * 4;
+      const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      // Either locally brighter than surrounding background, OR unambiguously bright neutral white paper
+      // (keeps the center of large 3x3 / 3x4 blocks of touching cards solid even when localM is high).
+      if ((smooth[p] >= localM + 14 && smooth[p] >= 72) || (smooth[p] >= 158 && chroma < 36)) {
         mask[p] = 1;
       }
     }
@@ -350,6 +824,7 @@ function detectBrightCards(
   const maxCardArea = imgArea * 0.16;
 
   const rawComps: RawComponent[] = [];
+  const giantSplitCandidates: CardCandidate[] = [];
   let hasGiantWhiteRegion = false;
   let nextLabel = 1;
 
@@ -402,11 +877,21 @@ function detectBrightCards(
 
       if (count > imgArea * 0.18) {
         hasGiantWhiteRegion = true;
-        continue;
       }
 
-      if (count < minCardArea || count > maxCardArea) continue;
+      if (count < minCardArea) continue;
       if (touchesBorder && count < imgArea * 0.015) continue;
+
+      if (count > maxCardArea) {
+        // Large merged cluster of touching cards (or white table): split directly by symbol groups
+        const symCards = splitRegionBySymbolGroups(pixels, rgba, w, h);
+        if (symCards && symCards.length >= 2) {
+          for (const sc of symCards) {
+            giantSplitCandidates.push(sc);
+          }
+        }
+        continue;
+      }
 
       const comp = buildComponentFromPixels(pixels, w, h, touchesBorder);
       if (comp) rawComps.push(comp);
@@ -426,9 +911,12 @@ function detectBrightCards(
       : 0;
 
   const makeCandidate = (comp: RawComponent, splitChildren?: CardCandidate[]): CardCandidate | null => {
-    // Cards under strong perspective can be trapezoidal, so allow down to 0.70
-    if (comp.rectangularity < 0.70) return null;
-    if (comp.aspect > 2.45 && !splitChildren) return null;
+    // Allow non-rectangular merged clusters (e.g. L/T-shaped 3+ touching cards) when splitChildren are present
+    if (!splitChildren) {
+      // Cards under strong perspective can be trapezoidal, so allow down to 0.70
+      if (comp.rectangularity < 0.70) return null;
+      if (comp.aspect > 2.45) return null;
+    }
 
     // Expand quad slightly outward by 2.5px to compensate for 2px erosion
     const rawQuad = approximateCardQuad(comp.hull);
@@ -445,9 +933,18 @@ function detectBrightCards(
     return { quad, area: qArea, center: { x: cx, y: cy }, splitChildren };
   };
 
-  // Recursively build candidate (with optional splitChildren for touching cards)
+  // Recursively build candidate (with symbol-group splitting first, then geometric split fallback)
   const buildWithSplit = (comp: RawComponent, depth: number): CardCandidate | null => {
-    // Compute local median hullArea of up to 3 nearest single-like neighbors (perspective-safe)
+    // 1. Primary split: detect distinct symbol groups inside this bright region.
+    // Works for 2, 3, 4+ touching cards in ANY arrangement (side-by-side, end-to-end, L-shape, 2x2, tilted).
+    if (depth === 0) {
+      const symCards = splitRegionBySymbolGroups(comp.pixels, rgba, w, h);
+      if (symCards && symCards.length >= 2) {
+        return makeCandidate(comp, symCards);
+      }
+    }
+
+    // 2. Secondary fallback: geometric neck/crease split for elongated or oversized pairs
     let localMedArea = globalMedHullArea;
     if (rawComps.length >= 4) {
       const nbrs = rawComps
@@ -495,7 +992,7 @@ function detectBrightCards(
     return makeCandidate(comp);
   };
 
-  const candidates: CardCandidate[] = [];
+  const candidates: CardCandidate[] = giantSplitCandidates.slice();
   for (const comp of rawComps) {
     const cand = buildWithSplit(comp, 0);
     if (cand) candidates.push(cand);
